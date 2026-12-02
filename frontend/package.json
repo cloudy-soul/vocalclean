@@ -1,0 +1,1 @@
+{"name":"vocalclean","private":true,"scripts":{"build":"tsc --noEmit && vite build","dev":"vite"},"dependencies":{"react":"^19","react-dom":"^19","wavesurfer.js":"^7","lucide-react":"^0.468"},"devDependencies":{"@types/react":"^19","@types/react-dom":"^19","typescript":"^5","vite":"^6"}}
