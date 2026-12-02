@@ -27,6 +27,7 @@ function App() {
   const [selected, setSelected] = useState<string>()
   const [busy, setBusy] = useState('Loading studio demo…')
   const [error, setError] = useState('')
+  const [batchResult, setBatchResult] = useState<{url:string; message:string}>()
   const [mode, setMode] = useState<'original'|'cleaned'>('original')
   const [version, setVersion] = useState('')
   const [format, setFormat] = useState('wav')
@@ -36,6 +37,7 @@ function App() {
   const [help, setHelp] = useState(false)
   const [dragging, setDragging] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
+  const batchPicker = useRef<HTMLInputElement>(null)
   const waveform = useRef<HTMLDivElement>(null)
   const player = useRef<WaveSurfer | null>(null)
   const resumeAt = useRef(0)
@@ -48,6 +50,38 @@ function App() {
     (region.type === 'rapid_inhale' || settings.remove_normal_breaths) &&
     region.score >= .94 - .58 * settings.sensitivity / 100 + (region.type === 'long_inhale' ? .07 : 0)
   )
+
+  useEffect(() => {
+    return () => { if (batchResult) URL.revokeObjectURL(batchResult.url) }
+  }, [batchResult])
+
+  async function cleanBatch(file:File) {
+    setError('')
+    setBatchResult(undefined)
+    setBusy('Cleaning ZIP recordings automatically…')
+    try {
+      if (file.size > 256 * 1024 ** 2) throw new Error('ZIP uploads must be 256 MB or smaller.')
+      const form = new FormData()
+      form.append('file', file)
+      const response = await fetch('/api/audio/batch', {method:'POST', body:form})
+      if (!response.ok) {
+        const failure = await response.json().catch(() => ({}))
+        throw new Error(typeof failure.detail === 'string' ? failure.detail : 'The batch could not be processed.')
+      }
+      const cleaned = Number(response.headers.get('X-Tracks-Cleaned'))
+      const skipped = Number(response.headers.get('X-Tracks-Skipped'))
+      const url = URL.createObjectURL(await response.blob())
+      setBatchResult({url, message:`Cleaned ${cleaned} ${cleaned === 1 ? 'recording' : 'recordings'}.${skipped ? ` Skipped ${skipped}. See skipped-tracks.txt in the ZIP.` : ''}`})
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'vocalclean-batch.zip'
+      link.click()
+    } catch (failure) {
+      setError((failure as Error).message)
+    } finally {
+      setBusy('')
+    }
+  }
 
   async function load(file?:File) {
     setError('')
@@ -165,13 +199,15 @@ function App() {
 
   return <>
     <header className="top"><div className="brand"><div className="logo"><AudioLines size={23}/></div><div>Vocal<span>Clean</span><small>VOCAL STUDIO</small></div></div>
-      <div className="top-actions"><button className="icon help" title="Editor help" aria-label="Editor help" onClick={() => setHelp(!help)}><CircleHelp size={20}/></button><button className="button secondary" disabled={!!busy} onClick={() => picker.current?.click()}><Upload size={16}/> Upload audio</button></div>
+      <div className="top-actions"><button className="icon help" title="Editor help" aria-label="Editor help" onClick={() => setHelp(!help)}><CircleHelp size={20}/></button><button className="button secondary" disabled={!!busy} onClick={() => picker.current?.click()}><Upload size={16}/> Upload audio</button><button className="button secondary batch-button" disabled={!!busy} onClick={() => batchPicker.current?.click()}><Upload size={16}/> Upload ZIP</button></div>
     </header>
     <input ref={picker} type="file" accept=".wav,.mp3,.flac,audio/wav,audio/mpeg,audio/flac" hidden onChange={event => {const file = event.target.files?.[0]; if (file) void load(file); event.target.value = ''}}/>
-    <main onDragOver={event => {event.preventDefault(); if (event.dataTransfer.types.includes('Files')) setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!busy && event.dataTransfer.files[0]) void load(event.dataTransfer.files[0])}}>
-      <div className="intro"><h1>Breath Cleaner</h1><p>Find and reduce audible inhales in isolated vocal recordings.</p></div>
+    <input ref={batchPicker} type="file" accept=".zip,application/zip" hidden onChange={event => {const file = event.target.files?.[0]; if (file) void cleanBatch(file); event.target.value = ''}}/>
+    <main onDragOver={event => {event.preventDefault(); if (event.dataTransfer.types.includes('Files')) setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); const file = event.dataTransfer.files[0]; if (!busy && file) void (/\.zip$/i.test(file.name) ? cleanBatch(file) : load(file))}}>
+      <div className="intro"><h1>Breath Cleaner</h1><p>Find and reduce audible inhales in isolated vocals. Upload a ZIP to clean a batch automatically.</p></div>
       {help && <div className="notice"><Headphones size={18}/> Upload a WAV, MP3, or FLAC up to 64 MB and 5 minutes. Audition each candidate, choose what to reduce, then compare and export.<button className="icon" onClick={() => setHelp(false)} aria-label="Close help"><X size={16}/></button></div>}
-      {(busy || error || dragging) && <div role={error ? 'alert' : 'status'} className={'notice ' + (error ? 'error' : '')}>{error || (dragging ? 'Drop an isolated vocal recording to analyze it.' : busy)}</div>}
+      {(busy || error || dragging) && <div role={error ? 'alert' : 'status'} className={'notice ' + (error ? 'error' : '')}>{error || (dragging ? 'Drop a vocal recording or ZIP archive.' : busy)}</div>}
+      {batchResult && <div className="notice batch-result" role="status"><span>{batchResult.message}</span><a href={batchResult.url} download="vocalclean-batch.zip">Download cleaned ZIP</a></div>}
       <div className="workspace">
         <div className="left">
           <section className="panel wave-panel">

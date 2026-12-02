@@ -20,3 +20,7 @@ input[type=range]{width:100%;height:5px;appearance:none;border-radius:10px;backg
 footer{display:flex;justify-content:space-between;gap:12px;color:#a297b4;font-size:11px;padding:18px 0}footer span{gap:6px}
 @media(max-width:850px){.workspace{grid-template-columns:minmax(0,1fr) 260px;gap:12px}.left,aside{gap:12px}.panel-head,.setting,.export-body,.event,.table-head{padding-left:12px;padding-right:12px}}
 @media(max-width:680px){.workspace{grid-template-columns:1fr}.top{padding:0 15px;height:62px}main{padding:24px 14px 0}h1{font-size:38px}.top-actions{gap:7px}.event-time{gap:4px;font-size:9px}.event,.table-head{grid-template-columns:minmax(0,1.55fr) minmax(0,1fr) minmax(0,.65fr) 57px}.track .segmented button{padding:5px}.track-icon{display:none}.legend{font-size:10px}}
+
+.batch-button{background:#bc9bff;color:#201134;border-color:#bc9bff}.batch-button:hover{background:#d0b8ff}
+.batch-result{justify-content:space-between;flex-wrap:wrap}.batch-result a{color:#e2ccff;font-weight:700}
+@media(max-width:420px){.top{gap:7px}.top-actions .button{padding:0 7px;font-size:11px}.top-actions .button svg,.top-actions .help{display:none}.brand{font-size:18px}}

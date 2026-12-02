@@ -4,10 +4,12 @@ import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 from threading import Lock
 from typing import Literal
 from uuid import UUID, uuid4
+from zlib import error as ZipDataError
 
 import numpy as np
 import soundfile as sf
@@ -22,6 +24,9 @@ from removal import apply_removal
 
 LIMIT = 64 * 1024**2
 MAX_SECONDS = 300
+BATCH_LIMIT = 256 * 1024**2
+BATCH_TRACKS = 50
+BATCH_OUTPUT_LIMIT = 512 * 1024**2
 RETENTION_SECONDS = 3600
 storage = tempfile.TemporaryDirectory(prefix="vocalclean-")
 root = Path(storage.name)
@@ -42,7 +47,7 @@ class Processing(Settings):
     overrides: dict[str, bool] = Field(default_factory=dict, max_length=4096)
 
 
-def register(original, name):
+def decode(original):
     info = sf.info(original)
     if info.format not in {"WAV", "WAVEX", "RF64", "MP3", "FLAC"}:
         raise ValueError("Choose a WAV, MP3, or FLAC recording.")
@@ -51,13 +56,18 @@ def register(original, name):
     audio, rate = sf.read(original, dtype="float64", always_2d=True)
     if not np.isfinite(audio).all():
         raise ValueError("The recording contains invalid audio samples.")
+    subtype = info.subtype if info.subtype in PCM else "PCM_U8" if info.subtype == "PCM_S8" else "PCM_24"
+    return audio, rate, subtype
+
+
+def register(original, name):
+    audio, rate, subtype = decode(original)
     monitor = original.parent / "original.wav"
-    subtype = info.subtype if info.subtype in PCM else "PCM_24"
     sf.write(monitor, audio, rate, subtype=subtype)
     ident = original.parent.name
     job = {
         "id": ident, "name": name, "duration": len(audio) / rate,
-        "sample_rate": rate, "channels": info.channels, "subtype": subtype,
+        "sample_rate": rate, "channels": audio.shape[1], "subtype": subtype,
         "detections": detect(audio, rate), "created": time.monotonic(),
     }
     with lock:
@@ -131,6 +141,82 @@ def upload(file: UploadFile):
         shutil.rmtree(folder, ignore_errors=True)
         message = str(exc) if isinstance(exc, ValueError) else "The file could not be decoded. Choose a valid WAV, MP3, or FLAC."
         raise HTTPException(422, message) from exc
+
+
+def copy_limited(source, destination, limit):
+    total = 0
+    with destination.open("wb") as target:
+        while chunk := source.read(1024 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise ValueError("File exceeds the size limit.")
+            target.write(chunk)
+
+
+@app.post("/api/audio/batch")
+def batch(file: UploadFile):
+    folder = Path(tempfile.mkdtemp(prefix="batch-", dir=root))
+    try:
+        archive = folder / "upload.zip"
+        try:
+            copy_limited(file.file, archive, BATCH_LIMIT)
+        except ValueError as exc:
+            raise HTTPException(413, "ZIP uploads must be 256 MB or smaller.") from exc
+
+        output = folder / "cleaned.zip"
+        failures = []
+        completed = 0
+        output_size = 0
+        settings = Processing(remove_normal_breaths=True)
+        with ZipFile(archive) as incoming, ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=1) as outgoing:
+            tracks = []
+            for entry in incoming.infolist():
+                path = PurePosixPath(entry.filename.replace(chr(92), "/"))
+                if not entry.is_dir() and not any(part.startswith(".") or part == "__MACOSX" for part in path.parts):
+                    if path.suffix.lower() in {".wav", ".mp3", ".flac"}:
+                        tracks.append((entry, path))
+            if not tracks:
+                raise HTTPException(422, "The ZIP contains no WAV, MP3, or FLAC recordings.")
+            if len(tracks) > BATCH_TRACKS or sum(entry.file_size for entry, _ in tracks) > BATCH_LIMIT:
+                raise HTTPException(413, "Use up to 50 recordings and 256 MB of audio after unzipping.")
+
+            for index, (entry, path) in enumerate(tracks, 1):
+                source = folder / "source"
+                cleaned = folder / "track.wav"
+                try:
+                    with incoming.open(entry) as stream:
+                        copy_limited(stream, source, LIMIT)
+                    audio, rate, subtype = decode(source)
+                    apply_removal(audio, rate, detect(audio, rate), settings)
+                    sf.write(cleaned, audio, rate, subtype=subtype)
+                    size = cleaned.stat().st_size
+                    if output_size + size > BATCH_OUTPUT_LIMIT:
+                        raise ValueError("Adding this track would exceed the 512 MB WAV output limit.")
+                    # Numbered basenames keep duplicate source names unique without extracting archive paths.
+                    safe_stem = "".join(char if char.isalnum() or char in " ._-" else "_" for char in path.stem)
+                    outgoing.write(cleaned, f"{index:02d} - {safe_stem[:120]}-cleaned.wav")
+                    completed += 1
+                    output_size += size
+                except (sf.LibsndfileError, ValueError, BadZipFile, ZipDataError, RuntimeError) as exc:
+                    message = str(exc) if isinstance(exc, ValueError) else "Could not read or decode this recording."
+                    failures.append(f"{entry.filename!r}: {message}")
+                finally:
+                    source.unlink(missing_ok=True)
+                    cleaned.unlink(missing_ok=True)
+            if failures:
+                outgoing.writestr("skipped-tracks.txt", "\n".join(failures) + "\n")
+        if not completed:
+            raise HTTPException(422, "No recordings could be cleaned. " + failures[0])
+        archive.unlink()
+        return FileResponse(output, media_type="application/zip", filename="vocalclean-batch.zip",
+                            headers={"X-Tracks-Cleaned": str(completed), "X-Tracks-Skipped": str(len(failures))},
+                            background=BackgroundTask(shutil.rmtree, folder, ignore_errors=True))
+    except BadZipFile as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(422, "Choose a valid ZIP archive.") from exc
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 @app.post("/api/audio/demo")
